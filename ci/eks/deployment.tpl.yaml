@@ -1,0 +1,60 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ${K8S_DEPLOYMENT_NAME}
+  namespace: ${K8S_NAMESPACE}
+  labels:
+    app: ${K8S_DEPLOYMENT_NAME}
+spec:
+  replicas: ${K8S_REPLICAS}
+  selector:
+    matchLabels:
+      app: ${K8S_DEPLOYMENT_NAME}
+  template:
+    metadata:
+      labels:
+        app: ${K8S_DEPLOYMENT_NAME}
+    spec:
+      serviceAccountName: ${K8S_SERVICE_ACCOUNT}
+      containers:
+        - name: ia-agente
+          image: ${IMAGE_URI}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: ${K8S_CONTAINER_PORT}
+          env:
+            - name: APP_HOST
+              value: "0.0.0.0"
+            - name: APP_PORT
+              value: "${K8S_CONTAINER_PORT}"
+            - name: APP_MODULE
+              value: "${APP_MODULE}"
+            - name: APP_HEALTHCHECK_PATH
+              value: "${K8S_HEALTHCHECK_PATH}"
+          envFrom:
+            - secretRef:
+                name: ${K8S_SECRET_NAME}
+          resources:
+            requests:
+              cpu: ${K8S_CPU_REQUEST}
+              memory: ${K8S_MEMORY_REQUEST}
+            limits:
+              cpu: ${K8S_CPU_LIMIT}
+              memory: ${K8S_MEMORY_LIMIT}
+          livenessProbe:
+            httpGet:
+              path: ${K8S_HEALTHCHECK_PATH}
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 5
+          readinessProbe:
+            httpGet:
+              path: ${K8S_HEALTHCHECK_PATH}
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 5

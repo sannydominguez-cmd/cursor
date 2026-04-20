@@ -1,0 +1,45 @@
+{
+  "family": "${ECS_TASK_FAMILY}",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "${ECS_TASK_CPU}",
+  "memory": "${ECS_TASK_MEMORY}",
+  "executionRoleArn": "${ECS_EXECUTION_ROLE_ARN}",
+  "taskRoleArn": "${ECS_TASK_ROLE_ARN}",
+  "containerDefinitions": [
+    {
+      "name": "${ECS_CONTAINER_NAME}",
+      "image": "${IMAGE_URI}",
+      "essential": true,
+      "portMappings": [
+        {
+          "containerPort": ${ECS_APP_PORT},
+          "protocol": "tcp"
+        }
+      ],
+      "environment": [
+        { "name": "APP_PORT", "value": "${ECS_APP_PORT}" },
+        { "name": "APP_MODULE", "value": "${APP_MODULE}" },
+        { "name": "APP_HEALTHCHECK_PATH", "value": "${ECS_HEALTHCHECK_PATH}" }
+      ],
+      "healthCheck": {
+        "command": [
+          "CMD-SHELL",
+          "curl -f http://localhost:${ECS_APP_PORT}${ECS_HEALTHCHECK_PATH} || exit 1"
+        ],
+        "interval": ${ECS_HEALTHCHECK_INTERVAL},
+        "timeout": ${ECS_HEALTHCHECK_TIMEOUT},
+        "retries": ${ECS_HEALTHCHECK_RETRIES},
+        "startPeriod": ${ECS_HEALTHCHECK_START_PERIOD}
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "${ECS_LOG_GROUP}",
+          "awslogs-region": "${AWS_REGION}",
+          "awslogs-stream-prefix": "${ECS_CONTAINER_NAME}"
+        }
+      }
+    }
+  ]
+}

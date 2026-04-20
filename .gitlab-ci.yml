@@ -1,0 +1,148 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+    - if: '$CI_PIPELINE_SOURCE == "pipeline"'
+
+stages:
+  - validar
+  - build
+  - deploy
+
+default:
+  interruptible: true
+  retry:
+    max: 1
+    when:
+      - runner_system_failure
+      - api_failure
+      - stuck_or_timeout_failure
+
+variables:
+  ECR_REPOSITORY: "ia_agente"
+  IMAGE_TAG: "$CI_COMMIT_SHORT_SHA"
+  ECS_TASK_DEFINITION_TEMPLATE: "ci/ecs/task-definition.tpl.json"
+  K8S_DEPLOYMENT_TEMPLATE: "ci/eks/deployment.tpl.yaml"
+  K8S_SERVICE_TEMPLATE: "ci/eks/service.tpl.yaml"
+
+validar_activos_ci:
+  stage: validar
+  image: alpine:3.20
+  script:
+    - |
+      set -euo pipefail
+      for archivo in \
+        agent/Dockerfile \
+        ci/ecs/deploy.sh \
+        ci/ecs/task-definition.tpl.json \
+        ci/eks/deploy.sh \
+        ci/eks/deployment.tpl.yaml \
+        ci/eks/service.tpl.yaml \
+      ; do
+        test -f "$archivo" || (echo "Falta archivo requerido: $archivo" && exit 1)
+      done
+      echo "Activos de CI/CD para ECS y EKS detectados."
+
+build_push_ecr:
+  stage: build
+  image: docker:27.1.2
+  services:
+    - name: docker:27.1.2-dind
+      command: ["--tls=true"]
+  variables:
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_CERTDIR: "/certs"
+    DOCKER_TLS_VERIFY: "1"
+    DOCKER_CERT_PATH: "$DOCKER_TLS_CERTDIR/client"
+  before_script:
+    - apk add --no-cache bash curl jq python3 py3-pip
+    - pip3 install --no-cache-dir awscli
+  script:
+    - |
+      set -euo pipefail
+      : "${AWS_REGION:?Debe definir AWS_REGION en variables de GitLab}"
+      : "${AWS_ACCOUNT_ID:?Debe definir AWS_ACCOUNT_ID en variables de GitLab}"
+      if [ -n "${AWS_ROLE_ARN_BUILD:-}" ] && [ -n "${CI_JOB_JWT_V2:-}" ]; then
+        export AWS_WEB_IDENTITY_TOKEN_FILE="${CI_PROJECT_DIR}/aws_token_build"
+        printf "%s" "$CI_JOB_JWT_V2" > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+        export AWS_ROLE_ARN="$AWS_ROLE_ARN_BUILD"
+      fi
+      ECR_REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+      IMAGE_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}"
+      LATEST_IMAGE_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:latest"
+
+      aws sts get-caller-identity
+      aws ecr describe-repositories --repository-names "$ECR_REPOSITORY" --region "$AWS_REGION" >/dev/null 2>&1 || \
+        aws ecr create-repository --repository-name "$ECR_REPOSITORY" --region "$AWS_REGION" >/dev/null
+
+      aws ecr get-login-password --region "$AWS_REGION" | \
+        docker login --username AWS --password-stdin "$ECR_REGISTRY"
+
+      docker build -f agent/Dockerfile -t "$IMAGE_URI" .
+      docker push "$IMAGE_URI"
+
+      if [ "${CI_COMMIT_BRANCH:-}" = "${CI_DEFAULT_BRANCH:-}" ]; then
+        docker tag "$IMAGE_URI" "$LATEST_IMAGE_URI"
+        docker push "$LATEST_IMAGE_URI"
+      fi
+
+      {
+        echo "AWS_REGION=$AWS_REGION"
+        echo "AWS_ACCOUNT_ID=$AWS_ACCOUNT_ID"
+        echo "ECR_REGISTRY=$ECR_REGISTRY"
+        echo "ECR_REPOSITORY=$ECR_REPOSITORY"
+        echo "IMAGE_TAG=$IMAGE_TAG"
+        echo "IMAGE_URI=$IMAGE_URI"
+      } > build.env
+  artifacts:
+    reports:
+      dotenv: build.env
+    paths:
+      - build.env
+
+deploy_ecs:
+  stage: deploy
+  image: python:3.12-alpine
+  needs:
+    - job: build_push_ecr
+      artifacts: true
+  before_script:
+    - apk add --no-cache bash curl jq gettext
+    - pip install --no-cache-dir awscli
+  script:
+    - |
+      set -euo pipefail
+      if [ -n "${AWS_ROLE_ARN_ECS:-}" ] && [ -n "${CI_JOB_JWT_V2:-}" ]; then
+        export AWS_WEB_IDENTITY_TOKEN_FILE="${CI_PROJECT_DIR}/aws_token_ecs"
+        printf "%s" "$CI_JOB_JWT_V2" > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+        export AWS_ROLE_ARN="$AWS_ROLE_ARN_ECS"
+      fi
+      bash ci/ecs/deploy.sh
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+    - when: never
+
+deploy_eks:
+  stage: deploy
+  image: python:3.12-alpine
+  needs:
+    - job: build_push_ecr
+      artifacts: true
+  before_script:
+    - apk add --no-cache bash curl gettext kubectl
+    - pip install --no-cache-dir awscli
+  script:
+    - |
+      set -euo pipefail
+      if [ -n "${AWS_ROLE_ARN_EKS:-}" ] && [ -n "${CI_JOB_JWT_V2:-}" ]; then
+        export AWS_WEB_IDENTITY_TOKEN_FILE="${CI_PROJECT_DIR}/aws_token_eks"
+        printf "%s" "$CI_JOB_JWT_V2" > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+        export AWS_ROLE_ARN="$AWS_ROLE_ARN_EKS"
+      fi
+      bash ci/eks/deploy.sh
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+    - when: never
